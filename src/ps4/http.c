@@ -126,6 +126,14 @@ static int parse_content_length(const char *header) {
     return atoi(p + 15);
 }
 
+static int parse_header_int(const char *header, const char *name) {
+    const char *p = my_strcasestr(header, name);
+    if (!p) return -1;
+    p += strlen(name);
+    while (*p == ' ' || *p == '\t') p++;
+    return atoi(p);
+}
+
 /* Read exactly n bytes from socket */
 static int recv_exact(int sock, void *buf, int n) {
     char *p = buf;
@@ -183,6 +191,9 @@ int http_get(const char *host, int port, const char *path,
     char hdr[4096];
     recv_headers(sock, hdr, sizeof(hdr));
     resp->status = parse_status(hdr);
+    resp->retry_after = parse_header_int(hdr, "Retry-After:");
+    resp->rate_limit_remaining = parse_header_int(hdr, "X-RateLimit-Remaining:");
+    resp->rate_limit_reset = parse_header_int(hdr, "X-RateLimit-Reset:");
 
     int cl = parse_content_length(hdr);
     if (cl > 0) {

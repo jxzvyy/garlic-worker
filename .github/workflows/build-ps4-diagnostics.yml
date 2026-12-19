@@ -1,0 +1,43 @@
+name: Build PS4 diagnostics ELF
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/ps4-pfs-diagnostics
+
+permissions:
+  contents: read
+
+jobs:
+  build-ps4:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 xxd unzip wget git
+
+      - name: Build PS4 SDK with firmware 13.52 support
+        run: |
+          git clone https://github.com/ps4-payload-dev/sdk.git ps4-sdk-src
+          git -C ps4-sdk-src checkout --detach ec404898c2829712d9b774cbf5ee6ad5c388a949
+          make -C ps4-sdk-src DESTDIR="$PWD/ps4-sdk/ps4-payload-sdk" install
+
+      - name: Build PS4 ELF
+        run: |
+          make ps4 PS4_PAYLOAD_SDK="$PWD/ps4-sdk/ps4-payload-sdk"
+          sha256sum garlic-worker-ps4.elf > garlic-worker-ps4.elf.sha256
+
+      - name: Upload PS4 ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: garlic-worker-ps4-v1.7.10-pfs-diagnostics
+          if-no-files-found: error
+          path: |
+            garlic-worker-ps4.elf
+            garlic-worker-ps4.elf.sha256

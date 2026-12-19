@@ -275,7 +275,11 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
     mkdir(dest, 0777);
 
     DIR *d = opendir(mnt);
-    if (!d) return -1;
+    if (!d) {
+        garlic_log("[Garlic] copy_mounted_to_result: opendir failed %s (errno=%d)\n",
+                   mnt, errno);
+        return -1;
+    }
 
     struct dirent *ent;
     while ((ent = readdir(d))) {
@@ -287,11 +291,26 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
         snprintf(dst_path, sizeof(dst_path), "%s/%s", dest, ent->d_name);
 
         struct stat st;
-        if (stat(src_path, &st) < 0) continue;
+        if (stat(src_path, &st) < 0) {
+            garlic_log("[Garlic] copy_mounted_to_result: stat failed %s (errno=%d)\n",
+                       src_path, errno);
+            closedir(d);
+            return -1;
+        }
         if (S_ISDIR(st.st_mode))
-            copy_dir_recursive(src_path, dst_path);
+            if (copy_dir_recursive(src_path, dst_path) < 0) {
+                garlic_log("[Garlic] copy_mounted_to_result: directory copy failed %s -> %s\n",
+                           src_path, dst_path);
+                closedir(d);
+                return -1;
+            }
         else
-            copy_file(src_path, dst_path);
+            if (copy_file(src_path, dst_path) < 0) {
+                garlic_log("[Garlic] copy_mounted_to_result: file copy failed %s -> %s\n",
+                           src_path, dst_path);
+                closedir(d);
+                return -1;
+            }
     }
     closedir(d);
     return 0;
@@ -435,6 +454,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     uint64_t data_size = 0;
     if (saveblocks > 0) {
         data_size = (uint64_t)saveblocks * 32768;
+        garlic_log("[Garlic] Encrypt: using saveblocks=%d -> data_size=%llu\n",
+                   saveblocks, (unsigned long long)data_size);
     } else {
         DIR *d = opendir(files_dir);
         if (d) {
@@ -449,6 +470,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
             closedir(d);
         }
         if (data_size < 32 * 1024 * 1024) data_size = 32 * 1024 * 1024;
+        garlic_log("[Garlic] Encrypt: saveblocks missing/zero; estimated data_size=%llu\n",
+                   (unsigned long long)data_size);
     }
 
     garlic_log("[Garlic] Encrypt: data_size=%llu savename=%s\n",
@@ -479,10 +502,13 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     worker_log(cfg, job_id, "INFO", "Copying files into PFS...");
     const char *mnt = save_get_mount_point();
     if (copy_dir_pfs(files_dir, mnt) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to copy files into PFS (out of space?)");
+        garlic_log("[Garlic] Encrypt: copy_dir_pfs failed src=%s dst=%s errno=%d\n",
+                   files_dir, mnt, errno);
+        worker_log(cfg, job_id, "ERROR", "Failed to copy files into PFS (see local log)");
         save_unmount();
         return -1;
     }
+    garlic_log("[Garlic] Encrypt: copy_dir_pfs completed\n");
     sync();
 
     /* Verify entry count — the PS4 kernel silently drops directory entries
@@ -501,10 +527,13 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
             save_unmount();
             return -1;
         }
+        garlic_log("[Garlic] Encrypt: PFS entry verification passed (%llu entries)\n",
+                   (unsigned long long)s_src);
     }
 
     /* Patch account ID if provided */
     if (account_id[0]) {
+        garlic_log("[Garlic] Encrypt: patching account ID\n");
         uint8_t new_aid[8];
         char sfo_path[MAX_PATH_LEN];
         snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", mnt);
@@ -521,6 +550,7 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
         worker_log(cfg, job_id, "ERROR", "Cannot finalize save: unmount failed");
         return -1;
     }
+    garlic_log("[Garlic] Encrypt: unmount completed\n");
 
     /* Copy result to result dir and zip.
      * For PS4, encrypt produces both the save file and a .bin sealed key. */
@@ -531,6 +561,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     char result_save[MAX_PATH_LEN];
     snprintf(result_save, sizeof(result_save), "%s/%s", result_dir, savename);
     if (copy_file(img_path, result_save) < 0) {
+        garlic_log("[Garlic] Encrypt: final save copy failed src=%s dst=%s errno=%d\n",
+                   img_path, result_save, errno);
         worker_log(cfg, job_id, "ERROR", "Failed to copy finalized save to the result");
         unlink(result_save);
         unlink(img_path);
@@ -543,6 +575,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     snprintf(bin_src, sizeof(bin_src), "%s.bin", img_path);
     snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", result_dir, savename);
     if (copy_file(bin_src, bin_dst) < 0) {
+        garlic_log("[Garlic] Encrypt: sealed-key copy failed src=%s dst=%s errno=%d\n",
+                   bin_src, bin_dst, errno);
         worker_log(cfg, job_id, "ERROR", "Failed to copy the PS4 sealed-key companion");
         unlink(result_save);
         unlink(bin_dst);
@@ -958,6 +992,17 @@ void worker_loop(worker_config_t *cfg) {
             continue;
         }
 
+        if (resp.status == 429) {
+            int wait = cfg->poll_interval;
+            if (resp.retry_after > wait) wait = resp.retry_after;
+            if (wait < 1) wait = 1;
+            garlic_log("[Garlic] HTTP /next: 429 Retry-After=%d remaining=%d reset=%d body=%.160s\n",
+                       resp.retry_after, resp.rate_limit_remaining,
+                       resp.rate_limit_reset, resp.body);
+            sleep(wait);
+            continue;
+        }
+
         if (resp.status == 426) {
             /* Below MIN_WORKER_VERSION — fetch replacement and hand over */
             garlic_log("[Garlic] Server rejected worker as outdated (426). "
@@ -968,7 +1013,8 @@ void worker_loop(worker_config_t *cfg) {
         }
 
         if (resp.status != 200) {
-            garlic_log("[Garlic] Unexpected status %d from /next\n", resp.status);
+            garlic_log("[Garlic] Unexpected status %d from /next (body=%.160s)\n",
+                       resp.status, resp.body);
             sleep(cfg->poll_interval);
             continue;
         }
