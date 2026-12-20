@@ -194,8 +194,24 @@ static int _copy_pfs_recursive(const char *src, const char *dst,
             if (fd >= 0) close(fd);
             r = copy_file(sp, dp);
         }
-        if (r >= 0 && (chown(dp, metadata.uid, metadata.gid) < 0 ||
-                       chmod(dp, metadata.mode) < 0)) r = -4;
+        if (r >= 0) {
+            /* PS4 PFS can reject chown(2) with EINVAL even though the file
+             * was copied successfully.  Ownership is controlled by the PFS
+             * container, so this specific metadata failure is non-fatal. */
+            if (chown(dp, metadata.uid, metadata.gid) < 0) {
+                int chown_errno = errno;
+                garlic_log("[Garlic] PFS chown rejected: %s uid=%u gid=%u errno=%d\n",
+                           dp, (unsigned)metadata.uid, (unsigned)metadata.gid,
+                           chown_errno);
+                if (chown_errno != EINVAL)
+                    r = -4;
+            }
+            if (r >= 0 && chmod(dp, metadata.mode) < 0) {
+                garlic_log("[Garlic] PFS chmod failed: %s mode=%o errno=%d\n",
+                           dp, (unsigned)metadata.mode, errno);
+                r = -4;
+            }
+        }
         if (r < 0) {
             garlic_log("[Garlic] PFS copy failed: %s -> %s (rc=%d errno=%d)\n",
                        sp, dp, r, errno);
