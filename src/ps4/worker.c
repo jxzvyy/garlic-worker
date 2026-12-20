@@ -315,25 +315,39 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
 /* PS4 saves come in pairs: SAVENAME + SAVENAME.bin
  * Skip .bin files — they are sealed key companions, not saves.
  * Returns count of non-.bin regular files. */
-static int find_save_files(const char *dir, char saves[][MAX_PATH_LEN], int max) {
+static int find_save_files_recursive(const char *dir, char saves[][MAX_PATH_LEN],
+                                     int max, int *count) {
     DIR *d = opendir(dir);
-    if (!d) return 0;
-    int count = 0;
+    if (!d) return -1;
     struct dirent *ent;
-    while ((ent = readdir(d)) && count < max) {
+    while ((ent = readdir(d)) && *count < max) {
         if (ent->d_name[0] == '.') continue;
-        /* Skip .bin sealed key companions */
-        int len = strlen(ent->d_name);
-        if (len > 4 && strcmp(ent->d_name + len - 4, ".bin") == 0) continue;
         char path[MAX_PATH_LEN];
         snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-            snprintf(saves[count], MAX_PATH_LEN, "%s", path);
-            count++;
+        if (stat(path, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            find_save_files_recursive(path, saves, max, count);
+            continue;
         }
+        if (!S_ISREG(st.st_mode)) continue;
+
+        /* Skip .bin sealed-key companions. */
+        int len = strlen(ent->d_name);
+        if (len > 4 && strcmp(ent->d_name + len - 4, ".bin") == 0) continue;
+
+        snprintf(saves[*count], MAX_PATH_LEN, "%s", path);
+        (*count)++;
     }
     closedir(d);
+    return 0;
+}
+
+static int find_save_files(const char *dir, char saves[][MAX_PATH_LEN], int max) {
+    int count = 0;
+    if (find_save_files_recursive(dir, saves, max, &count) < 0) {
+        return 0;
+    }
     return count;
 }
 
