@@ -41,3 +41,5 @@ jobs:
           path: |
             garlic-worker-ps4.elf
             garlic-worker-ps4.elf.sha256
+
+# Keep the diagnostic ELF build running on branch updates.
