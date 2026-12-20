@@ -43,3 +43,5 @@ jobs:
             garlic-worker-ps4.elf.sha256
 
 # Keep the diagnostic ELF build running on branch updates.
+
+# Build recursive resign fix.
