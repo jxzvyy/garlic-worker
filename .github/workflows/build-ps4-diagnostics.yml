@@ -45,3 +45,5 @@ jobs:
 # Keep the diagnostic ELF build running on branch updates.
 
 # Build recursive resign fix.
+
+# Build SFO diagnostics update.
