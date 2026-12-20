@@ -91,3 +91,5 @@ int main(void) {
 
     return 0;
 }
+
+    garlic_log("[Garlic] Build: PS4 resign diagnostics 47c895a\n");
