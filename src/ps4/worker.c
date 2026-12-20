@@ -290,27 +290,22 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
         snprintf(src_path, sizeof(src_path), "%s/%s", mnt, ent->d_name);
         snprintf(dst_path, sizeof(dst_path), "%s/%s", dest, ent->d_name);
 
-        struct stat st;
-        if (stat(src_path, &st) < 0) {
-            garlic_log("[Garlic] copy_mounted_to_result: stat failed %s (errno=%d)\n",
-                       src_path, errno);
-            closedir(d);
-            return -1;
+        /* PFS stat() can report a directory with unexpected mode bits on
+         * some PS4 mounts.  opendir() is the reliable directory test here. */
+        DIR *child_dir = opendir(src_path);
+        int copy_rc;
+        if (child_dir) {
+            closedir(child_dir);
+            copy_rc = copy_dir_recursive(src_path, dst_path);
+        } else {
+            copy_rc = copy_file(src_path, dst_path);
         }
-        if (S_ISDIR(st.st_mode))
-            if (copy_dir_recursive(src_path, dst_path) < 0) {
-                garlic_log("[Garlic] copy_mounted_to_result: directory copy failed %s -> %s\n",
+        if (copy_rc < 0) {
+                garlic_log("[Garlic] copy_mounted_to_result: copy failed %s -> %s\n",
                            src_path, dst_path);
                 closedir(d);
                 return -1;
-            }
-        else
-            if (copy_file(src_path, dst_path) < 0) {
-                garlic_log("[Garlic] copy_mounted_to_result: file copy failed %s -> %s\n",
-                           src_path, dst_path);
-                closedir(d);
-                return -1;
-            }
+        }
     }
     closedir(d);
     return 0;
@@ -399,7 +394,14 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             continue;
         }
 
-        copy_mounted_to_result(result_dir, basename, include_sce_sys);
+        if (copy_mounted_to_result(result_dir, basename, include_sce_sys) < 0) {
+            worker_logf(cfg, job_id, "WARNING",
+                        "Failed to copy decrypted files for %s", basename);
+            save_unmount();
+            unlink(data_path);
+            unlink(bin_dst);
+            continue;
+        }
         save_unmount();
         unlink(data_path);
         unlink(bin_dst);
