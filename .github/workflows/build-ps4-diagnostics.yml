@@ -2,12 +2,9 @@ name: Build PS4 diagnostics ELF
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Branch or tag to build"
-        required: true
-        default: "fix/ps4-pfs-diagnostics"
-        type: string
+  push:
+    branches:
+      - fix/ps4-pfs-diagnostics
 
 permissions:
   contents: read
@@ -19,8 +16,6 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
 
       - name: Install build dependencies
         run: |
@@ -32,12 +27,6 @@ jobs:
           git clone https://github.com/ps4-payload-dev/sdk.git ps4-sdk-src
           git -C ps4-sdk-src checkout --detach ec404898c2829712d9b774cbf5ee6ad5c388a949
           make -C ps4-sdk-src DESTDIR="$PWD/ps4-sdk/ps4-payload-sdk" install
-
-      - name: Show selected source revision
-        run: |
-          echo "Requested ref: ${{ inputs.ref }}"
-          git rev-parse HEAD
-          git status --short
 
       - name: Build PS4 ELF
         run: |
@@ -52,3 +41,11 @@ jobs:
           path: |
             garlic-worker-ps4.elf
             garlic-worker-ps4.elf.sha256
+
+# Keep the diagnostic ELF build running on branch updates.
+
+# Build recursive resign fix.
+
+# Build SFO diagnostics update.
+
+# Keep the retry build current.

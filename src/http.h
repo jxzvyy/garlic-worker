@@ -10,6 +10,9 @@ typedef struct {
     int  status;
     char body[HTTP_BODY_MAX];
     int  body_len;
+    int  retry_after;
+    int  rate_limit_remaining;
+    int  rate_limit_reset;
 } http_response_t;
 
 /* GET request, response body in memory */

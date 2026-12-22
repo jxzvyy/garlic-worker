@@ -11,6 +11,7 @@
 
 #include "util.h"
 #include "../ps5/chives.h"
+#include "log.h"
 
 void delete_recursive(const char *path) {
     DIR *d = opendir(path);
@@ -35,11 +36,18 @@ void delete_recursive(const char *path) {
 
 int copy_file(const char *src, const char *dst) {
     int sfd = open(src, O_RDONLY);
-    if (sfd < 0) return -1;
+    if (sfd < 0) {
+        garlic_log("[Garlic] copy_file: open source failed: %s (errno=%d)\n", src, errno);
+        return -1;
+    }
     struct stat st;
     int have_stat = (fstat(sfd, &st) == 0);
     int dfd = open(dst, O_CREAT | O_WRONLY, 0777);
-    if (dfd < 0) { close(sfd); return -2; }
+    if (dfd < 0) {
+        garlic_log("[Garlic] copy_file: open destination failed: %s (errno=%d)\n", dst, errno);
+        close(sfd);
+        return -2;
+    }
     char buf[BUF_SIZE];
     off_t total = 0;
     ssize_t n;
@@ -47,12 +55,18 @@ int copy_file(const char *src, const char *dst) {
         ssize_t written = 0;
         while (written < n) {
             ssize_t w = write(dfd, buf + written, n - written);
-            if (w <= 0) { close(sfd); close(dfd); return -3; }
+            if (w <= 0) {
+                garlic_log("[Garlic] copy_file: write failed: %s (errno=%d)\n", dst, errno);
+                close(sfd); close(dfd); return -3;
+            }
             written += w;
         }
         total += n;
     }
-    if (n < 0 || ftruncate(dfd, total) < 0) { close(sfd); close(dfd); return -4; }
+    if (n < 0 || ftruncate(dfd, total) < 0) {
+        garlic_log("[Garlic] copy_file: read/truncate failed: %s (errno=%d)\n", dst, errno);
+        close(sfd); close(dfd); return -4;
+    }
     /* Force mode 0777 regardless of umask — the game verifies save file mode
      * and flags 0775 (world-write stripped by default umask=022) as corrupt. */
     fchmod(dfd, 0777);
@@ -145,9 +159,12 @@ static int _copy_pfs_recursive(const char *src, const char *dst,
                                 const char *src_base, int preserve_sce_sys,
                                 const chives_geometry_t *geometry) {
     if (mkdir(dst, 0777) < 0 && errno != EEXIST)
-        fprintf(stderr, "[_copy_pfs_recursive] mkdir %s failed (errno=%d)\n", dst, errno);
+        garlic_log("[Garlic] PFS mkdir failed: %s (errno=%d)\n", dst, errno);
     DIR *d = opendir(src);
-    if (!d) return -1;
+    if (!d) {
+        garlic_log("[Garlic] PFS opendir failed: %s (errno=%d)\n", src, errno);
+        return -1;
+    }
 
     struct dirent *ent;
     while ((ent = readdir(d))) {
@@ -163,21 +180,41 @@ static int _copy_pfs_recursive(const char *src, const char *dst,
 
         pfs_metadata_t metadata = pfs_metadata_for_path(relpath, geometry);
         struct stat st;
-        if (stat(sp, &st) < 0) continue;
+        if (stat(sp, &st) < 0) {
+            garlic_log("[Garlic] PFS stat failed: %s (errno=%d)\n", sp, errno);
+            closedir(d);
+            return -2;
+        }
         int r;
         if (S_ISDIR(st.st_mode)) {
             r = _copy_pfs_recursive(sp, dp, src_base, preserve_sce_sys, geometry);
         } else {
             int fd = open(dp, O_CREAT | O_TRUNC, 0777);
-            if (fd < 0) fprintf(stderr, "[_copy_pfs_recursive] open %s failed (errno=%d)\n", dp, errno);
+            if (fd < 0) garlic_log("[Garlic] PFS open failed: %s (errno=%d)\n", dp, errno);
             if (fd >= 0) close(fd);
             r = copy_file(sp, dp);
         }
-        if (r >= 0 && (chown(dp, metadata.uid, metadata.gid) < 0 ||
-                       chmod(dp, metadata.mode) < 0)) r = -4;
+        if (r >= 0) {
+            /* PS4 PFS can reject chown(2) with EINVAL even though the file
+             * was copied successfully.  Ownership is controlled by the PFS
+             * container, so this specific metadata failure is non-fatal. */
+            if (chown(dp, metadata.uid, metadata.gid) < 0) {
+                int chown_errno = errno;
+                garlic_log("[Garlic] PFS chown rejected: %s uid=%u gid=%u errno=%d\n",
+                           dp, (unsigned)metadata.uid, (unsigned)metadata.gid,
+                           chown_errno);
+                if (chown_errno != EINVAL)
+                    r = -4;
+            }
+            if (r >= 0 && chmod(dp, metadata.mode) < 0) {
+                garlic_log("[Garlic] PFS chmod failed: %s mode=%o errno=%d\n",
+                           dp, (unsigned)metadata.mode, errno);
+                r = -4;
+            }
+        }
         if (r < 0) {
-            fprintf(stderr, "[_copy_pfs_recursive] %s -> %s failed (rc=%d errno=%d)\n",
-                    sp, dp, r, errno);
+            garlic_log("[Garlic] PFS copy failed: %s -> %s (rc=%d errno=%d)\n",
+                       sp, dp, r, errno);
             closedir(d);
             return r;
         }
