@@ -1,0 +1,8 @@
+# Copy to /data/garlic/config.ini on the PS4
+serverHost=garlicsaves.com
+serverPort=80
+workerKey=YOUR_WORKER_KEY
+pollInterval=30
+connectionMode=http
+workDir=/data/garlic/work
+killPort=8088
