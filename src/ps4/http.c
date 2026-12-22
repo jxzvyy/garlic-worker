@@ -114,10 +114,16 @@ static int recv_headers(int sock, char *buf, int buf_size) {
 }
 
 static int parse_status(const char *header) {
-    /* HTTP/1.x NNN ... */
-    const char *p = strchr(header, ' ');
+    /* HTTP/1.x NNN ... . Only accept a real status line. */
+    const char *p = header;
+    while (*p == ' ' || *p == '\\t' || *p == '\\r' || *p == '\\n') p++;
+    if (strncmp(p, "HTTP/", 5) != 0) return 0;
+    p = strchr(p, ' ');
     if (!p) return 0;
-    return atoi(p + 1);
+    while (*p == ' ') p++;
+    if (p[0] < '1' || p[0] > '5' ||
+        p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return 0;
+    return atoi(p);
 }
 
 static int parse_content_length(const char *header) {
@@ -210,6 +216,13 @@ int http_get(const char *host, int port, const char *path,
         }
     }
     resp->body[resp->body_len] = 0;
+
+    /* Some gateways wrap an HTTP error response inside the body. Recover
+     * its status so 502/503/504 are retried instead of reported as status 0. */
+    if (resp->status == 0 && resp->body_len >= 12) {
+        int embedded = parse_status(resp->body);
+        if (embedded > 0) resp->status = embedded;
+    }
 
     close(sock);
     return 0;
