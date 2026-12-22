@@ -1048,9 +1048,16 @@ void worker_loop(worker_config_t *cfg) {
         }
 
         if (resp.status != 200) {
-            garlic_log("[Garlic] Unexpected status %d from /next (body=%.160s)\n",
-                       resp.status, resp.body);
-            sleep(cfg->poll_interval);
+            if (resp.status == 502 || resp.status == 503 || resp.status == 504) {
+                garlic_log("[Garlic] Temporary upstream status %d from /next; retrying in %ds\n",
+                           resp.status, cfg->poll_interval);
+            } else {
+                garlic_log("[Garlic] Unexpected status %d from /next (body=%.160s); retrying\n",
+                           resp.status, resp.body);
+            }
+            /* A gateway outage must not terminate the worker. The previous
+             * job was already acknowledged before this poll. */
+            sleep(cfg->poll_interval > 0 ? cfg->poll_interval : 10);
             continue;
         }
 
