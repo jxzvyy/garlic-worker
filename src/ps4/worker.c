@@ -275,7 +275,11 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
     mkdir(dest, 0777);
 
     DIR *d = opendir(mnt);
-    if (!d) return -1;
+    if (!d) {
+        garlic_log("[Garlic] copy_mounted_to_result: opendir failed %s (errno=%d)\n",
+                   mnt, errno);
+        return -1;
+    }
 
     struct dirent *ent;
     while ((ent = readdir(d))) {
@@ -286,12 +290,22 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
         snprintf(src_path, sizeof(src_path), "%s/%s", mnt, ent->d_name);
         snprintf(dst_path, sizeof(dst_path), "%s/%s", dest, ent->d_name);
 
-        struct stat st;
-        if (stat(src_path, &st) < 0) continue;
-        if (S_ISDIR(st.st_mode))
-            copy_dir_recursive(src_path, dst_path);
-        else
-            copy_file(src_path, dst_path);
+        /* PFS stat() can report a directory with unexpected mode bits on
+         * some PS4 mounts.  opendir() is the reliable directory test here. */
+        DIR *child_dir = opendir(src_path);
+        int copy_rc;
+        if (child_dir) {
+            closedir(child_dir);
+            copy_rc = copy_dir_recursive(src_path, dst_path);
+        } else {
+            copy_rc = copy_file(src_path, dst_path);
+        }
+        if (copy_rc < 0) {
+                garlic_log("[Garlic] copy_mounted_to_result: copy failed %s -> %s\n",
+                           src_path, dst_path);
+                closedir(d);
+                return -1;
+        }
     }
     closedir(d);
     return 0;
@@ -301,25 +315,39 @@ static int copy_mounted_to_result(const char *result_dir, const char *save_name,
 /* PS4 saves come in pairs: SAVENAME + SAVENAME.bin
  * Skip .bin files — they are sealed key companions, not saves.
  * Returns count of non-.bin regular files. */
-static int find_save_files(const char *dir, char saves[][MAX_PATH_LEN], int max) {
+static int find_save_files_recursive(const char *dir, char saves[][MAX_PATH_LEN],
+                                     int max, int *count) {
     DIR *d = opendir(dir);
-    if (!d) return 0;
-    int count = 0;
+    if (!d) return -1;
     struct dirent *ent;
-    while ((ent = readdir(d)) && count < max) {
+    while ((ent = readdir(d)) && *count < max) {
         if (ent->d_name[0] == '.') continue;
-        /* Skip .bin sealed key companions */
-        int len = strlen(ent->d_name);
-        if (len > 4 && strcmp(ent->d_name + len - 4, ".bin") == 0) continue;
         char path[MAX_PATH_LEN];
         snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-            snprintf(saves[count], MAX_PATH_LEN, "%s", path);
-            count++;
+        if (stat(path, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            find_save_files_recursive(path, saves, max, count);
+            continue;
         }
+        if (!S_ISREG(st.st_mode)) continue;
+
+        /* Skip .bin sealed-key companions. */
+        int len = strlen(ent->d_name);
+        if (len > 4 && strcmp(ent->d_name + len - 4, ".bin") == 0) continue;
+
+        snprintf(saves[*count], MAX_PATH_LEN, "%s", path);
+        (*count)++;
     }
     closedir(d);
+    return 0;
+}
+
+static int find_save_files(const char *dir, char saves[][MAX_PATH_LEN], int max) {
+    int count = 0;
+    if (find_save_files_recursive(dir, saves, max, &count) < 0) {
+        return 0;
+    }
     return count;
 }
 
@@ -380,7 +408,14 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             continue;
         }
 
-        copy_mounted_to_result(result_dir, basename, include_sce_sys);
+        if (copy_mounted_to_result(result_dir, basename, include_sce_sys) < 0) {
+            worker_logf(cfg, job_id, "WARNING",
+                        "Failed to copy decrypted files for %s", basename);
+            save_unmount();
+            unlink(data_path);
+            unlink(bin_dst);
+            continue;
+        }
         save_unmount();
         unlink(data_path);
         unlink(bin_dst);
@@ -435,6 +470,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     uint64_t data_size = 0;
     if (saveblocks > 0) {
         data_size = (uint64_t)saveblocks * 32768;
+        garlic_log("[Garlic] Encrypt: using saveblocks=%d -> data_size=%llu\n",
+                   saveblocks, (unsigned long long)data_size);
     } else {
         DIR *d = opendir(files_dir);
         if (d) {
@@ -449,6 +486,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
             closedir(d);
         }
         if (data_size < 32 * 1024 * 1024) data_size = 32 * 1024 * 1024;
+        garlic_log("[Garlic] Encrypt: saveblocks missing/zero; estimated data_size=%llu\n",
+                   (unsigned long long)data_size);
     }
 
     garlic_log("[Garlic] Encrypt: data_size=%llu savename=%s\n",
@@ -479,10 +518,13 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     worker_log(cfg, job_id, "INFO", "Copying files into PFS...");
     const char *mnt = save_get_mount_point();
     if (copy_dir_pfs(files_dir, mnt) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to copy files into PFS (out of space?)");
+        garlic_log("[Garlic] Encrypt: copy_dir_pfs failed src=%s dst=%s errno=%d\n",
+                   files_dir, mnt, errno);
+        worker_log(cfg, job_id, "ERROR", "Failed to copy files into PFS (see local log)");
         save_unmount();
         return -1;
     }
+    garlic_log("[Garlic] Encrypt: copy_dir_pfs completed\n");
     sync();
 
     /* Verify entry count — the PS4 kernel silently drops directory entries
@@ -501,10 +543,13 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
             save_unmount();
             return -1;
         }
+        garlic_log("[Garlic] Encrypt: PFS entry verification passed (%llu entries)\n",
+                   (unsigned long long)s_src);
     }
 
     /* Patch account ID if provided */
     if (account_id[0]) {
+        garlic_log("[Garlic] Encrypt: patching account ID\n");
         uint8_t new_aid[8];
         char sfo_path[MAX_PATH_LEN];
         snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", mnt);
@@ -517,10 +562,13 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
         worker_log(cfg, job_id, "INFO", "Patched and verified account ID");
     }
 
-    if (save_unmount() < 0) {
+    int unmount_ret = save_unmount();
+    garlic_log("[Garlic] Encrypt: save_unmount returned %d\n", unmount_ret);
+    if (unmount_ret < 0) {
         worker_log(cfg, job_id, "ERROR", "Cannot finalize save: unmount failed");
         return -1;
     }
+    garlic_log("[Garlic] Encrypt: unmount completed\n");
 
     /* Copy result to result dir and zip.
      * For PS4, encrypt produces both the save file and a .bin sealed key. */
@@ -531,6 +579,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     char result_save[MAX_PATH_LEN];
     snprintf(result_save, sizeof(result_save), "%s/%s", result_dir, savename);
     if (copy_file(img_path, result_save) < 0) {
+        garlic_log("[Garlic] Encrypt: final save copy failed src=%s dst=%s errno=%d\n",
+                   img_path, result_save, errno);
         worker_log(cfg, job_id, "ERROR", "Failed to copy finalized save to the result");
         unlink(result_save);
         unlink(img_path);
@@ -543,6 +593,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     snprintf(bin_src, sizeof(bin_src), "%s.bin", img_path);
     snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", result_dir, savename);
     if (copy_file(bin_src, bin_dst) < 0) {
+        garlic_log("[Garlic] Encrypt: sealed-key copy failed src=%s dst=%s errno=%d\n",
+                   bin_src, bin_dst, errno);
         worker_log(cfg, job_id, "ERROR", "Failed to copy the PS4 sealed-key companion");
         unlink(result_save);
         unlink(bin_dst);
@@ -571,19 +623,23 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
                           const char *params, const char *work_dir) {
     char account_id[64] = {0};
     json_get_string(params, "account_id", account_id, sizeof(account_id));
+    garlic_log("[Garlic] Resign: account_id=%s\n", account_id[0] ? "provided" : "missing");
     if (!account_id[0]) {
+        garlic_log("[Garlic] Resign: aborting because account_id is missing\n");
         worker_log(cfg, job_id, "ERROR", "No account_id provided");
         return -1;
     }
 
     uint8_t new_aid[8];
     if (sfo_account_from_hex(account_id, new_aid) < 0) {
+        garlic_log("[Garlic] Resign: account_id format rejected\n");
         worker_log(cfg, job_id, "ERROR", "Invalid account_id format");
         return -1;
     }
 
     worker_log(cfg, job_id, "INFO", "Downloading files...");
     if (worker_download_files(cfg, job_id, work_dir) < 0) {
+        garlic_log("[Garlic] Resign: file download failed\n");
         worker_log(cfg, job_id, "ERROR", "Failed to download files");
         return -1;
     }
@@ -596,7 +652,9 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
 
     char saves[64][MAX_PATH_LEN];
     int save_count = find_save_files(files_dir, saves, 64);
+    garlic_log("[Garlic] Resign: find_save_files(%s) -> %d\n", files_dir, save_count);
     if (save_count == 0) {
+        garlic_log("[Garlic] Resign: no save files found under %s\n", files_dir);
         worker_log(cfg, job_id, "ERROR", "No save files found");
         return -1;
     }
@@ -615,7 +673,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
         garlic_log("[Garlic] Resign: copying save to %s\n", data_path);
         if (copy_file(save_path, data_path) < 0) {
-            garlic_log("[Garlic] Resign: copy failed for %s\n", basename);
+            garlic_log("[Garlic] Resign: copy failed for %s (src=%s dst=%s errno=%d)\n",
+                       basename, save_path, data_path, errno);
             worker_logf(cfg, job_id, "WARNING", "Failed to copy %s", basename);
             continue;
         }
@@ -632,6 +691,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         int mount_ret = save_mount(data_path);
         garlic_log("[Garlic] Resign: save_mount returned %d\n", mount_ret);
         if (mount_ret < 0) {
+            garlic_log("[Garlic] Resign: mount failed for %s (ret=%d errno=%d)\n",
+                       basename, mount_ret, errno);
             worker_logf(cfg, job_id, "WARNING", "Failed to mount %s", basename);
             unlink(data_path);
             unlink(bin_dst);
@@ -643,6 +704,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo",
                  save_get_mount_point());
         if (patch_sfo_account(sfo_path, new_aid, NULL) < 0) {
+            garlic_log("[Garlic] Resign: param.sfo patch failed (%s errno=%d)\n",
+                       sfo_path, errno);
             worker_logf(cfg, job_id, "WARNING", "Cannot patch and verify param.sfo for %s", basename);
             save_unmount();
             unlink(data_path);
@@ -650,7 +713,10 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
             continue;
         }
 
-        if (save_unmount() < 0) {
+        int resign_unmount_ret = save_unmount();
+        garlic_log("[Garlic] Resign: save_unmount returned %d for %s\n",
+                   resign_unmount_ret, basename);
+        if (resign_unmount_ret < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot finalize %s", basename);
             unlink(data_path);
             unlink(bin_dst);
@@ -663,6 +729,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         char result_bin[MAX_PATH_LEN];
         snprintf(result_bin, sizeof(result_bin), "%s/%s.bin", result_dir, basename);
         if (copy_file(data_path, result_save) < 0 || copy_file(bin_dst, result_bin) < 0) {
+            garlic_log("[Garlic] Resign: result copy failed for %s (save=%s bin=%s errno=%d)\n",
+                       basename, result_save, result_bin, errno);
             worker_logf(cfg, job_id, "WARNING", "Failed to copy resigned %s to the result", basename);
             unlink(result_save);
             unlink(result_bin);
@@ -676,6 +744,7 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
     }
 
     if (processed == 0) {
+        garlic_log("[Garlic] Resign: processed zero saves\n");
         worker_log(cfg, job_id, "ERROR", "No saves could be resigned");
         return -1;
     }
@@ -958,6 +1027,17 @@ void worker_loop(worker_config_t *cfg) {
             continue;
         }
 
+        if (resp.status == 429) {
+            int wait = cfg->poll_interval;
+            if (resp.retry_after > wait) wait = resp.retry_after;
+            if (wait < 1) wait = 1;
+            garlic_log("[Garlic] HTTP /next: 429 Retry-After=%d remaining=%d reset=%d body=%.160s\n",
+                       resp.retry_after, resp.rate_limit_remaining,
+                       resp.rate_limit_reset, resp.body);
+            sleep(wait);
+            continue;
+        }
+
         if (resp.status == 426) {
             /* Below MIN_WORKER_VERSION — fetch replacement and hand over */
             garlic_log("[Garlic] Server rejected worker as outdated (426). "
@@ -968,8 +1048,16 @@ void worker_loop(worker_config_t *cfg) {
         }
 
         if (resp.status != 200) {
-            garlic_log("[Garlic] Unexpected status %d from /next\n", resp.status);
-            sleep(cfg->poll_interval);
+            if (resp.status == 502 || resp.status == 503 || resp.status == 504) {
+                garlic_log("[Garlic] Temporary upstream status %d from /next; retrying in %ds\n",
+                           resp.status, cfg->poll_interval);
+            } else {
+                garlic_log("[Garlic] Unexpected status %d from /next (body=%.160s); retrying\n",
+                           resp.status, resp.body);
+            }
+            /* A gateway outage must not terminate the worker. The previous
+             * job was already acknowledged before this poll. */
+            sleep(cfg->poll_interval > 0 ? cfg->poll_interval : 10);
             continue;
         }
 

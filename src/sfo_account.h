@@ -7,6 +7,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <errno.h>
+
+#include "log.h"
 
 static int sfo_account_from_hex(const char *hex, uint8_t bytes[8]) {
     if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
@@ -64,18 +67,44 @@ static int sfo_field_offset(int fd, const char *name, size_t within, size_t leng
 
 static int patch_sfo_account(const char *path, const uint8_t account[8], const uint32_t *uid) {
     int fd = open(path, O_RDWR);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        garlic_log("[Garlic] SFO: cannot open %s for account patch (errno=%d)\n", path, errno);
+        return -1;
+    }
     off_t account_offset, user_offset = 0;
     uint8_t check[8];
     int ret = -1;
-    if (sfo_field_offset(fd, "ACCOUNT_ID", 0, 8, &account_offset) < 0) goto done;
+    if (sfo_field_offset(fd, "ACCOUNT_ID", 0, 8, &account_offset) < 0) {
+        garlic_log("[Garlic] SFO: ACCOUNT_ID field missing or invalid in %s\n", path);
+        goto done;
+    }
     if (uid && sfo_field_offset(fd, "USER_ID", 0, 4, &user_offset) < 0 &&
-        sfo_field_offset(fd, "PARAMS", 4, 4, &user_offset) < 0) goto done;
-    if (pwrite(fd, account, 8, account_offset) != 8) goto done;
-    if (uid && pwrite(fd, uid, 4, user_offset) != 4) goto done;
-    if (fsync(fd) < 0 || pread(fd, check, 8, account_offset) != 8 ||
-        memcmp(check, account, 8)) goto done;
-    if (uid && (pread(fd, check, 4, user_offset) != 4 || memcmp(check, uid, 4))) goto done;
+        sfo_field_offset(fd, "PARAMS", 4, 4, &user_offset) < 0) {
+        garlic_log("[Garlic] SFO: USER_ID/PARAMS field missing or invalid in %s\n", path);
+        goto done;
+    }
+    if (pwrite(fd, account, 8, account_offset) != 8) {
+        garlic_log("[Garlic] SFO: ACCOUNT_ID write failed at offset %lld (errno=%d)\n",
+                   (long long)account_offset, errno);
+        goto done;
+    }
+    if (uid && pwrite(fd, uid, 4, user_offset) != 4) {
+        garlic_log("[Garlic] SFO: USER_ID write failed at offset %lld (errno=%d)\n",
+                   (long long)user_offset, errno);
+        goto done;
+    }
+    if (fsync(fd) < 0) {
+        garlic_log("[Garlic] SFO: fsync failed (errno=%d)\n", errno);
+        goto done;
+    }
+    if (pread(fd, check, 8, account_offset) != 8 || memcmp(check, account, 8)) {
+        garlic_log("[Garlic] SFO: ACCOUNT_ID verification failed\n");
+        goto done;
+    }
+    if (uid && (pread(fd, check, 4, user_offset) != 4 || memcmp(check, uid, 4))) {
+        garlic_log("[Garlic] SFO: USER_ID verification failed\n");
+        goto done;
+    }
     ret = 0;
 done:
     close(fd);

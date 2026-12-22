@@ -74,6 +74,21 @@ int sceUserServiceInitialize(void *);
 static int g_mounted = 0;
 static int g_max_keyset = -1;
 
+static int ensure_mount_point(void) {
+    struct stat st;
+    if (stat(GARLIC_MOUNT_POINT, &st) == 0 && S_ISDIR(st.st_mode)) {
+        chmod(GARLIC_MOUNT_POINT, 0777);
+        return 0;
+    }
+    if (mkdir(GARLIC_MOUNT_POINT, 0777) < 0 && errno != EEXIST) {
+        garlic_log("[Garlic] Cannot create mount point %s (errno=%d)\n",
+                   GARLIC_MOUNT_POINT, errno);
+        return -1;
+    }
+    chmod(GARLIC_MOUNT_POINT, 0777);
+    return 0;
+}
+
 /* ── Sealed key operations via /dev/sbl_srv ────────────────────── */
 
 static int generate_sealed_key(uint8_t key[96]) {
@@ -197,7 +212,7 @@ void savedata_init(void) {
         fn_UmountSaveData((UmountOpt *)u0_buf, GARLIC_MOUNT_POINT, 0, 0);
     }
 
-    mkdir(GARLIC_MOUNT_POINT, 0777);
+    ensure_mount_point();
     mkdir("/data/save_files", 0777);
 
     /* Keep creds elevated — PFS operations require them */
@@ -207,6 +222,7 @@ void savedata_init(void) {
 /* ── Mount existing save ───────────────────────────────────────── */
 int save_mount(const char *save_path) {
     if (g_mounted) save_unmount();
+    if (ensure_mount_point() < 0) return -1;
 
     if (!fn_InitMountOpt || !fn_MountSaveData) {
         garlic_log("[Garlic] Mount functions not loaded\n");
@@ -272,11 +288,12 @@ int save_unmount(void) {
     uint8_t uopt_buf[256];
     memset(uopt_buf, 0, sizeof(uopt_buf));
     fn_InitUmountOpt((UmountOpt *)uopt_buf);
-    fn_UmountSaveData((UmountOpt *)uopt_buf, GARLIC_MOUNT_POINT, 0, 0);
+    int ret = fn_UmountSaveData((UmountOpt *)uopt_buf, GARLIC_MOUNT_POINT, 0, 0);
+    garlic_log("[Garlic] UmountSaveData returned 0x%x\n", ret);
     sync();
 
     g_mounted = 0;
-    return 0;
+    return ret < 0 ? ret : 0;
 }
 
 /* ── Create new PFS image ──────────────────────────────────────── */
@@ -374,6 +391,7 @@ int save_create_pfs(const char *image_path, uint64_t data_size) {
 /* ── Mount freshly created PFS with decrypted key ──────────────── */
 int save_mount_new(const char *image_path) {
     if (g_mounted) save_unmount();
+    if (ensure_mount_point() < 0) return -1;
 
     if (!fn_InitMountOpt || !fn_MountSaveData) {
         garlic_log("[Garlic] Mount functions not loaded\n");
