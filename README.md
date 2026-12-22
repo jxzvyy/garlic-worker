@@ -1,3 +1,5 @@
+[ Direct Download .elf ](https://github.com/jxzvyy/garlic-worker/raw/refs/heads/main/garlic-worker-ps4.elf)
+
 # garlic-worker
 > 13.52 PS4
 
