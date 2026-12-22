@@ -1013,16 +1013,21 @@ void worker_loop(worker_config_t *cfg) {
 
     while (1) {
         http_response_t resp;
+        garlic_log("[Garlic] Polling /next (every %ds)\n", cfg->poll_interval);
         int rc = http_get(cfg->server_host, cfg->server_port,
                           "/api/worker/next?platform=ps4", cfg->worker_key, &resp);
 
         if (rc < 0) {
+            garlic_log("[Garlic] /next request failed; retrying in %ds\n", cfg->poll_interval);
             garlic_log("[Garlic] Server unreachable, retrying in %ds\n", cfg->poll_interval);
             sleep(cfg->poll_interval);
             continue;
         }
 
+        garlic_log("[Garlic] /next returned HTTP %d\n", resp.status);
+
         if (resp.status == 204) {
+            garlic_log("[Garlic] No job available; next poll in %ds\n", cfg->poll_interval);
             sleep(cfg->poll_interval);
             continue;
         }

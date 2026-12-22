@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - fix/ps4-pfs-diagnostics
+      - main
 
 permissions:
   contents: read
