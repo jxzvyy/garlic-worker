@@ -1,5 +1,5 @@
 [ Direct Download .elf ](https://github.com/jxzvyy/garlic-worker/raw/refs/heads/main/garlic-worker-ps4.elf)
-> 13.52 PS4
+> Fixes issues with 13.52 PS4 
 
 # garlic-worker
 
