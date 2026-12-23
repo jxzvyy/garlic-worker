@@ -375,10 +375,22 @@ int http_upload_file_chunked(const char *host, int port,
     snprintf(init_path, sizeof(init_path), "%s/init", base_path);
 
     http_response_t resp;
-    if (http_post_json(host, port, init_path, init_body, worker_key, &resp) < 0 ||
-        resp.status != 200) {
+    int init_ok = 0;
+    int init_rc = -1;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        init_rc = http_post_json(host, port, init_path, init_body, worker_key, &resp);
+        if (init_rc == 0 && resp.status == 200) {
+            init_ok = 1;
+            break;
+        }
+        garlic_log("[Garlic] Chunk init attempt %d failed (status=%d, rc=%d)\n",
+                   attempt + 1, resp.status, init_rc);
+        if (attempt < 4)
+            sleep(1 << attempt);
+    }
+    if (!init_ok) {
         close(fd);
-        garlic_log("[Garlic] Chunk init failed (status=%d)\n", resp.status);
+        garlic_log("[Garlic] Chunk init failed after 5 attempts (status=%d)\n", resp.status);
         return -1;
     }
 
