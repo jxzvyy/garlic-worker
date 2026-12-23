@@ -383,8 +383,8 @@ int http_upload_file_chunked(const char *host, int port,
             init_ok = 1;
             break;
         }
-        garlic_log("[Garlic] Chunk init attempt %d failed (status=%d, rc=%d)\n",
-                   attempt + 1, resp.status, init_rc);
+        garlic_log("[Garlic] Chunk init attempt %d failed (status=%d, rc=%d, errno=%d, body=%.160s)\n",
+                   attempt + 1, resp.status, init_rc, errno, resp.body);
         if (attempt < 4)
             sleep(1 << attempt);
     }
@@ -436,14 +436,18 @@ int http_upload_file_chunked(const char *host, int port,
         /* Retry up to 3 times */
         int success = 0;
         for (int attempt = 0; attempt < 3; attempt++) {
-            if (http_post_binary(host, port, chunk_path, chunk_buf, chunk_len,
-                                 worker_key, &resp) == 0 && resp.status == 200) {
+            int chunk_rc = http_post_binary(host, port, chunk_path, chunk_buf, chunk_len,
+                                            worker_key, &resp);
+            int chunk_errno = errno;
+            if (chunk_rc == 0 && resp.status == 200) {
                 success = 1;
                 break;
             }
-            garlic_log("[Garlic] Chunk %d/%d attempt %d failed, retrying...\n",
-                   i + 1, total_chunks, attempt + 1);
-            sleep(1 << attempt);
+            garlic_log("[Garlic] Chunk %d/%d attempt %d failed (rc=%d status=%d errno=%d body=%.160s)\n",
+                       i + 1, total_chunks, attempt + 1,
+                       chunk_rc, resp.status, chunk_errno, resp.body);
+            if (attempt < 2)
+                sleep(1 << attempt);
         }
 
         if (!success) {
